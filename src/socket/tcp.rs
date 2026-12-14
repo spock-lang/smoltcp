@@ -10297,4 +10297,58 @@ mod test {
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
     }
+
+
+    #[test]
+    fn test_fin_ignored_when_payload_truncated_by_receive_window() {
+        // Receiver with a 32-byte receive buffer (window = 32).
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::new(vec![0; 32]);
+        s.remote_last_win = 32;
+
+        // Peer sends a 64-byte segment with FIN set (bytes 0..64, FIN at seq+64).
+        // Only bytes 0..32 fit inside the 32-byte receive window; bytes 32..64 and
+        // the FIN lie past window_end and MUST NOT be accepted yet.
+        let payload: Vec<u8> = (0u8..64).collect();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload,
+                ..SEND_TEMPL
+            }
+        );
+
+        // Connection must still be Established (FIN was past window_end!),
+        // and the ACK number must be REMOTE_SEQ + 1 + 32 (NOT + 33!).
+        assert_eq!(s.state, State::Established);
+        assert!(!s.rx_fin_received);
+        assert_eq!(s.remote_seq_no + s.rx_buffer.len(), REMOTE_SEQ + 1 + 32);
+
+        // Drain the first 32 bytes and verify exact data.
+        let mut got = [0u8; 32];
+        assert_eq!(s.recv_slice(&mut got), Ok(32));
+        assert_eq!(got, &payload[..32]);
+        s.remote_last_ack = Some(REMOTE_SEQ + 1 + 32);
+        s.remote_last_win = 32;
+
+        // Now peer retransmits the remaining 32 bytes (32..64) with FIN.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 32,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload[32..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        let mut got2 = [0u8; 32];
+        assert_eq!(s.recv_slice(&mut got2), Ok(32));
+        assert_eq!(got2, &payload[32..]);
+    }
+
 }
