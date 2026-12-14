@@ -10297,4 +10297,58 @@ mod test {
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
     }
+
+
+    #[test]
+    fn test_fast_retransmit_does_not_exceed_flight_size_or_window() {
+        let mut s = socket_established();
+        s.set_nagle_enabled(false);
+        s.tx_buffer = SocketBuffer::new(vec![0; 512]);
+        s.remote_win_len = 32;
+
+        let data: Vec<u8> = (0u8..=255).cycle().take(256).collect();
+        assert_eq!(s.send_slice(&data), Ok(256));
+        s.close();
+
+        // Initial send respects remote_win_len = 32 (flight_size = 32, no FIN yet).
+        recv!(
+            s,
+            Ok(TcpRepr {
+                control: TcpControl::None,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..32],
+                ..RECV_TEMPL
+            })
+        );
+
+        // Three duplicate ACKs with window=32 trigger fast retransmit.
+        for t in 1..=4 {
+            send!(
+                s,
+                time t * 10,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_len: 32,
+                    ..SEND_TEMPL
+                }
+            );
+        }
+
+        // Fast retransmit must only retransmit already-in-flight bytes (32),
+        // NOT blast all 256 buffered bytes + FIN past the peer receive window!
+        recv!(
+            s,
+            time 40,
+            Ok(TcpRepr {
+                control: TcpControl::None,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..32],
+                ..RECV_TEMPL
+            })
+        );
+    }
+
 }
